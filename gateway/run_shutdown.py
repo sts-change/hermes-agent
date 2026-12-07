@@ -2107,12 +2107,12 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             )
         with disarm_after_teardown(_watchdog_done, getattr(self, "_shutdown_event", None), owner=self):
             await GatewayRunner._stop_begin_teardown(self, ctx)
-            timeout = effective_stop_drain_timeout(self)
+            timeout = effective_stop_drain_timeout(self, elapsed=ctx.elapsed())  # launchd's clock started at SIGTERM
             if timeout < self._restart_drain_timeout:
                 logger.warning(
-                    "Shutdown drain capped to %.0fs (configured %.0fs) to fit the live launchd exit "
-                    "timeout of %.0fs — launchd SIGKILLs past it",
-                    timeout, self._restart_drain_timeout, self._launchd_exit_timeout_s,
+                    "Shutdown drain capped to %.0fs (configured %.0fs, %.1fs already spent) to fit the "
+                    "live launchd exit timeout of %.0fs — launchd SIGKILLs past it",
+                    timeout, self._restart_drain_timeout, ctx.elapsed(), self._launchd_exit_timeout_s,
                 )
             await GatewayRunner._stop_drain_active_work(self, timeout, ctx)
             if ctx.timed_out:

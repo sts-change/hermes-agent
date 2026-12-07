@@ -170,15 +170,19 @@ def resolve_launchd_capped_drain(
     launchd_exit_timeout_s: float | None,
     *,
     cleanup_reserve_s: float = LAUNCHD_STOP_CLEANUP_RESERVE_S,
+    elapsed: float = 0.0,
 ) -> float:
     """Clamp a SIGTERM-driven stop drain to what launchd will actually allow.
 
     ``launchd_exit_timeout_s`` is the live ``exit timeout`` for this job (see
     :func:`read_launchd_exit_timeout_s`); ``None`` means no launchd budget
     applies and the configured drain is returned untouched. Otherwise the
-    drain may use at most ``exit_timeout - cleanup_reserve_s`` so the
+    drain must end ``cleanup_reserve_s`` before launchd's deadline so the
     post-drain teardown (interrupt agents, disconnect adapters, checkpoint
     and close SQLite) still completes before launchd escalates to SIGKILL.
+    launchd's clock starts at SIGTERM, so ``elapsed`` (seconds the stop has
+    already spent, e.g. notifying chats) comes off the drain: a drain that
+    starts 6s in may only run ``exit_timeout - reserve - 6``.
     Never *extends* the drain — an operator who configured a short one
     keeps it.
     """
@@ -187,11 +191,11 @@ def resolve_launchd_capped_drain(
     budget = _seconds(launchd_exit_timeout_s)  # None / non-numeric → 0.0 → no budget applies
     if budget <= 0.0:
         return drain
-    return min(drain, max(budget - _seconds(cleanup_reserve_s), 0.0))
+    return min(drain, max(budget - _seconds(cleanup_reserve_s) - _seconds(elapsed), 0.0))
 
 
-def effective_stop_drain_timeout(runner: object) -> float:
-    """Drain budget for the stop in progress on ``runner``.
+def effective_stop_drain_timeout(runner: object, *, elapsed: float = 0.0) -> float:
+    """Drain budget for the stop in progress on ``runner``, ``elapsed`` seconds into it.
 
     Signal-driven stops under launchd are timed by launchd's live
     ``ExitTimeOut`` (``runner._launchd_exit_timeout_s``, set at boot);
@@ -203,7 +207,7 @@ def effective_stop_drain_timeout(runner: object) -> float:
     drain = getattr(runner, "_restart_drain_timeout", DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT)
     if not getattr(runner, "_stop_requested_by_signal", False):
         return drain
-    return resolve_launchd_capped_drain(drain, getattr(runner, "_launchd_exit_timeout_s", None))
+    return resolve_launchd_capped_drain(drain, getattr(runner, "_launchd_exit_timeout_s", None), elapsed=elapsed)
 
 
 def effective_stop_watchdog_delay(runner: object, watchdog_delay: float) -> float:
