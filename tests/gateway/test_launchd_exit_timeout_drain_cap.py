@@ -122,3 +122,50 @@ def test_sigterm_handler_marks_stop_as_signal_driven_unless_planned_takeover(mon
     run_mod._start_gateway_make_shutdown_signal_handler(runner, [False])(signal.SIGTERM)
     assert runner._stop_requested_by_signal is (not takeover)
     assert effective_stop_drain_timeout(runner) == (180.0 if takeover else 50.0)
+
+
+def test_capped_drain_is_a_deadline_from_the_start_of_the_stop():
+    """The cleanup reserve is measured from SIGTERM: time the stop already spent before the drain
+    (notifying chats took 3-6s in the field) comes off the drain, not off the teardown after it."""
+    assert resolve_launchd_capped_drain(180.0, 60.0, elapsed=6.0) == _CAPPED - 6.0
+    assert resolve_launchd_capped_drain(180.0, 60.0, elapsed=70.0) == 0.0
+    # A short configured drain still fits, and no launchd budget leaves it untouched.
+    assert resolve_launchd_capped_drain(20.0, 60.0, elapsed=6.0) == 20.0
+    assert resolve_launchd_capped_drain(180.0, None, elapsed=6.0) == 180.0
+    signal_stop = _runner(drain=180.0, launchd=60.0, by_signal=True)
+    assert effective_stop_drain_timeout(signal_stop, elapsed=6.0) == _CAPPED - 6.0
+    assert effective_stop_drain_timeout(_runner(drain=180.0, launchd=60.0, by_signal=False), elapsed=6.0) == 180.0
+
+
+@pytest.mark.asyncio
+async def test_sigterm_stop_drain_ends_the_reserve_before_launchd_budget(monkeypatch):
+    """A real stop() under launchd: however long the pre-drain phase takes, the drain must end
+    ``LAUNCHD_STOP_CLEANUP_RESERVE_S`` before the live ExitTimeOut, measured from the start of the
+    stop, so the interrupt and teardown phases finish before the watchdog and launchd SIGKILL."""
+    from unittest.mock import patch
+
+    from tests.gateway.restart_test_helpers import make_restart_runner
+
+    runner, _adapter = make_restart_runner()
+    budget = LAUNCHD_STOP_CLEANUP_RESERVE_S + 0.5  # drain may end at most 0.5s into the stop
+    runner._restart_drain_timeout = 180.0
+    runner._launchd_exit_timeout_s = budget
+    runner._stop_requested_by_signal = True
+    pre_drain_s = 0.3
+
+    async def _slow_notify():
+        await asyncio.sleep(pre_drain_s)  # health: allow HX013 -- a slow pre-drain phase is the behaviour under test
+
+    drain_timeouts: list[float] = []
+
+    async def _drain(timeout, cron_timeout=None):
+        drain_timeouts.append(timeout)
+        return {}, False
+
+    runner._notify_active_sessions_of_shutdown = _slow_notify
+    runner._drain_active_agents = _drain
+    with patch("gateway.status.remove_pid_file"), patch("gateway.status.publish_runtime_status"):
+        await runner.stop()
+
+    assert len(drain_timeouts) == 1
+    assert drain_timeouts[0] <= budget - LAUNCHD_STOP_CLEANUP_RESERVE_S - pre_drain_s + 0.05
